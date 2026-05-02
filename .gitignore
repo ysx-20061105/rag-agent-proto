@@ -31,5 +31,12 @@ htmlcov/
 *.swp
 *.swo
 
+# Claude Code 本地配置
+.claude/settings.local.json
+
 # 输出目录
 output/
+
+# 杂项
+upload_test.py
+bm25_index/
