@@ -9,14 +9,27 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-
-# uv
 .venv/
+venv/
+*.pyc
+*.pyo
+
+# RAG 特定
+bm25_index.json
+bm25_index.pkl
+qdrant_storage/
+
+# 测试
+.coverage
+htmlcov/
+.pytest_cache/
+.tox/
 
 # IDE
 .idea/
 .vscode/
 *.swp
+*.swo
 
 # 输出目录
 output/

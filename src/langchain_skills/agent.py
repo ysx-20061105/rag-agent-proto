@@ -28,6 +28,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from .skill_loader import SkillLoader
 from .tools import ALL_TOOLS, SkillAgentContext
 from .stream import StreamEventEmitter, ToolCallTracker, is_success, DisplayLimits
+from .rag.models import FusedResult
 
 
 # 加载环境变量（override=True 确保 .env 文件覆盖系统环境变量）
@@ -61,6 +62,19 @@ def check_api_credentials() -> bool:
     """检查是否配置了 API 认证"""
     api_key, _ = get_anthropic_credentials()
     return api_key is not None
+
+
+RAG_SYSTEM_PROMPT = """你是知识库问答助手，基于 RAG（检索增强生成）系统提供答案。
+
+核心行为：
+- 根据 <rag_context> 中的参考资料回答用户问题
+- 每个引用片段带有编号 [1][2][3]...，在回答中标注来源编号
+- 如果参考资料与问题相关，优先使用参考资料并标注引用
+- 如果参考资料不充分或不相关，说明并基于自身知识补充
+- 回答保持简洁准确，不要编造不存在的引用来源
+
+引用格式示例：
+根据文档 [1]，... 同时 [2] 中提到..."""
 
 
 class LangChainSkillsAgent:
@@ -151,6 +165,20 @@ When a user request matches a skill's description, use the load_skill tool to ge
 
         return self.skill_loader.build_system_prompt(base_prompt)
 
+    def set_rag_mode(self, enabled: bool = True) -> None:
+        """切换 RAG 模式，重建 agent 使用 RAG 专用 system prompt.
+
+        Args:
+            enabled: True 进入 RAG 模式, False 退出.
+        """
+        if enabled:
+            rag_base = RAG_SYSTEM_PROMPT
+            self.system_prompt = self.skill_loader.build_system_prompt(rag_base)
+        else:
+            self.system_prompt = self._build_system_prompt()
+        # 重建 agent 以应用新 prompt
+        self.agent = self._create_agent()
+
     def _create_agent(self):
         """
         创建 LangChain Agent
@@ -194,7 +222,8 @@ When a user request matches a skill's description, use the load_skill tool to ge
 
         # 初始化模型
         model = init_chat_model(
-            self.model_name,
+            model_provider="anthropic",
+            model=self.model_name,
             **init_kwargs,
         )
 
@@ -357,6 +386,57 @@ When a user request matches a skill's description, use the load_skill tool to ge
 
         # 发送完成事件
         yield emitter.done(full_response).data
+
+    @staticmethod
+    def format_rag_context(results: list[FusedResult]) -> str:
+        """将 FusedResult 列表格式化为上下文文本.
+
+        Args:
+            results: RAG 检索融合结果列表.
+
+        Returns:
+            格式化的上下文字符串.
+        """
+        if not results:
+            return ""
+
+        parts = ["<rag_context>"]
+        for i, r in enumerate(results, 1):
+            title = r.h1_title or "未知来源"
+            subtitle = f" - {r.h2_title}" if r.h2_title else ""
+            parts.append(f"[{i}] {title}{subtitle}\n{r.content}")
+        parts.append("</rag_context>")
+        return "\n\n".join(parts)
+
+    def stream_events_with_rag(
+        self,
+        message: str,
+        rag_results: list[FusedResult],
+        thread_id: str = "default",
+    ) -> Iterator[dict]:
+        """带 RAG 上下文的事件级流式输出.
+
+        将 RAG 检索到的 chunks 作为参考资料注入消息，让 agent 基于知识库内容回答.
+
+        Args:
+            message: 用户原始消息.
+            rag_results: RAG 混合检索结果列表.
+            thread_id: 会话 ID.
+
+        Yields:
+            与 stream_events 相同格式的事件字典.
+        """
+        context = self.format_rag_context(rag_results)
+        if context:
+            augmented = (
+                f"根据以下参考资料回答问题。如果参考资料不相关，请说明并基于自身知识回答。\n\n"
+                f"{context}\n\n"
+                f"用户问题：{message}"
+            )
+        else:
+            augmented = message
+
+        yield from self.stream_events(augmented, thread_id=thread_id)
 
     def _process_chunk_content(self, chunk, emitter: StreamEventEmitter, tracker: ToolCallTracker):
         """处理 chunk 的 content"""

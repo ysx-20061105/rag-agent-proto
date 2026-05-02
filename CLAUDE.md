@@ -69,6 +69,83 @@ LangChain 流式传输中，工具参数可能分批到达：
 
 CLI 使用 `tool_id` 去重，允许同一工具调用发送多次（首次显示"执行中"，finalize 后更新完整参数）。
 
+## Hybrid RAG 模块
+
+### 架构概览
+
+混合 RAG 搜索引擎，结合 Qdrant 向量存储（HNSW）和 BM25 全文搜索，通过 RRF 融合算法实现双路检索融合。
+
+```
+用户查询
+    ↓
+Query Rewrite (LLM) → 多个查询变体
+    ↓
+┌───────────────────────────────────────────┐
+│  向量搜索              BM25 搜索            │
+│  (Qdrant HNSW)       (rank-bm25)          │
+└───────────────────────────────────────────┘
+    ↓                    ↓
+向量结果             BM25 结果
+    ↓                    ↓
+         RRF 融合 (k=60)
+              ↓
+         融合结果
+              ↓
+    答案生成 (LLM)
+              ↓
+    带引用的答案
+```
+
+### RAG 命令
+
+```bash
+# RAG 搜索
+uv run python -c "from rag.pipeline import HybridRAGPipeline; p = HybridRAGPipeline(); print(p.search('your query'))"
+
+# 上传文档
+uv run python -c "from rag.pipeline import HybridRAGPipeline; p = HybridRAGPipeline(); p.upload('path/to/doc.md')"
+
+# RAG 测试
+uv run python -m pytest tests/unit/test_chunker.py tests/unit/test_fusion.py tests/unit/test_citation.py -v
+```
+
+### RAG 环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `QDRANT_HOST` | localhost | Qdrant 服务地址 |
+| `QDRANT_PORT` | 6333 | Qdrant 服务端口 |
+| `QDRANT_COLLECTION` | hybrid_rag_chunks | 集合名称 |
+| `EMBEDDING_MODEL` | sentence-transformers/all-MiniLM-L6-v2 | 嵌入模型 |
+
+### RAG 模块结构
+
+```
+rag/
+├── __init__.py         # 模块导出
+├── models.py           # 数据模型 (Document, Chunk, FusedResult, etc.)
+├── exceptions.py       # 自定义异常
+├── constants.py        # 常量 (RRF_K=60, OVERLAP_CHARS=50)
+├── config.py           # 配置管理
+├── chunker.py          # Markdown H2 切块器
+├── vector_store.py     # Qdrant HNSW 向量存储
+├── bm25_search.py      # BM25 全文搜索
+├── fusion.py           # RRF 融合算法
+├── query_rewrite.py    # 查询改写
+├── citation.py         # 引用追踪
+├── answer_generator.py # 答案生成
+├── uploader.py         # 文档上传
+└── pipeline.py         # RAG Pipeline 编排
+
+rag_skills/
+└── hybrid-rag/          # LangChain Skill
+    ├── SKILL.md
+    └── scripts/
+        ├── index.sh     # 批量索引
+        ├── search.sh    # 搜索
+        └── upload.sh    # 上传
+```
+
 ## 代码约定
 
 ### 工具输出格式
@@ -107,3 +184,14 @@ Skills 搜索路径（优先级从高到低）：
 | `ANTHROPIC_BASE_URL` | 代理地址（可选） |
 | `CLAUDE_MODEL` | 模型名称，默认 `claude-sonnet-4-5-20250929` |
 | `MAX_TOKENS` | 最大 tokens，默认 16000 |
+
+<!-- SPECKIT START -->
+For additional context about technologies to be used, project structure,
+shell commands, and other important information, read the current plan:
+- [RAG Agent Integration Plan](./specs/002-rag-agent-integration/plan.md)
+- [RAG Agent Data Model](./specs/002-rag-agent-integration/data-model.md)
+- [RAG Agent Contracts](./specs/002-rag-agent-integration/contracts/)
+- [Hybrid RAG Plan](./specs/001-hybrid-rag-qdrant/plan.md)
+- [Hybrid RAG Data Model](./specs/001-hybrid-rag-qdrant/data-model.md)
+- [Hybrid RAG Contracts](./specs/001-hybrid-rag-qdrant/contracts/)
+<!-- SPECKIT END -->

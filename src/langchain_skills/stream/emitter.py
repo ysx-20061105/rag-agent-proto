@@ -49,6 +49,19 @@ class StreamEventEmitter:
         return StreamEvent("done", {"type": "done", "response": response})
 
     @staticmethod
+    def retrieval(results: list, query: str = "") -> StreamEvent:
+        """检索结果事件"""
+        items = []
+        for r in results:
+            items.append({
+                "h1_title": getattr(r, "h1_title", ""),
+                "h2_title": getattr(r, "h2_title", ""),
+                "content": getattr(r, "content", ""),
+                "fused_score": getattr(r, "fused_score", 0),
+            })
+        return StreamEvent("retrieval", {"type": "retrieval", "results": items, "query": query})
+
+    @staticmethod
     def error(message: str) -> StreamEvent:
         """错误事件"""
         return StreamEvent("error", {"type": "error", "message": message})

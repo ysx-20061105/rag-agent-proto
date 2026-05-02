@@ -35,12 +35,22 @@ from rich.table import Table
 from rich.live import Live
 from rich.text import Text
 from rich.spinner import Spinner
-from rich.layout import Layout
 from rich.syntax import Syntax
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from .agent import LangChainSkillsAgent, check_api_credentials
 from .skill_loader import SkillLoader
+from .rag import HybridRAGPipeline
+from .rag.exceptions import (
+    RAGError,
+    FileFormatError,
+    FileSizeError,
+    ParseError,
+    IndexError as RAGIndexError,
+    QdrantConnectionError,
+    BM25IndexError,
+    EmptyIndexError,
+    EmbeddingError,
+)
 from .stream import (
     ToolResultFormatter,
     has_args,
@@ -66,6 +76,26 @@ console = Console(
 # 全局工具结果格式化器
 formatter = ToolResultFormatter()
 
+# RAG 错误码 → 中文提示映射
+RAG_ERROR_MESSAGES = {
+    "RAG-001": "无法连接 Qdrant 服务，请检查 QDRANT_HOST 和 QDRANT_PORT 配置",
+    "RAG-002": "BM25 索引错误: {details}",
+    "RAG-003": "知识库为空，请先使用 /update 上传文档",
+    "RAG-004": "嵌入模型加载失败，请检查 EMBEDDING_MODEL 配置",
+    "RAG-100": "仅支持 .md 格式文件",
+    "RAG-101": "文件过大: {details}",
+    "RAG-102": "文档解析失败: {details}",
+    "RAG-103": "索引操作失败: {details}",
+}
+
+
+def format_rag_error(e: RAGError) -> str:
+    """将 RAG 异常转换为用户友好的中文提示."""
+    template = RAG_ERROR_MESSAGES.get(e.error_code)
+    if template:
+        return template.format(details=e.details) if "{details}" in template else template
+    return f"RAG 错误: {e.message}"
+
 
 # === 流式处理状态 ===
 
@@ -77,6 +107,7 @@ class StreamState:
         self.response_text = ""
         self.tool_calls = []
         self.tool_results = []
+        self.retrieval_results = []
         self.is_thinking = False
         self.is_responding = False
         self.is_processing = False  # 工具执行后等待 AI 继续处理
@@ -137,6 +168,9 @@ class StreamState:
                 "content": event.get("content", ""),
             })
 
+        elif event_type == "retrieval":
+            self.retrieval_results = event.get("results", [])
+
         elif event_type == "done":
             self.is_processing = False
             if not self.response_text:
@@ -159,6 +193,7 @@ class StreamState:
             "response_text": self.response_text,
             "tool_calls": self.tool_calls,
             "tool_results": self.tool_results,
+            "retrieval_results": self.retrieval_results,
             "is_thinking": self.is_thinking,
             "is_responding": self.is_responding,
             "is_processing": self.is_processing,
@@ -172,7 +207,6 @@ def display_final_results(
     args_max_length: int = DisplayLimits.ARGS_FORMATTED,
     show_thinking: bool = True,
     show_tools: bool = True,
-    show_response_panel: bool = True,
 ):
     """
     显示最终结果（非流式）
@@ -183,16 +217,11 @@ def display_final_results(
         tool_result_max_length: 工具结果最大显示长度
         args_max_length: 参数最大显示长度
         show_thinking: 是否显示 thinking
-        show_response_panel: 是否用 Panel 显示响应
     """
     # 显示 thinking
     if show_thinking and state.thinking_text:
-        display_thinking = state.thinking_text
-        if len(display_thinking) > thinking_max_length:
-            half = thinking_max_length // 2
-            display_thinking = display_thinking[:half] + "\n\n... (truncated) ...\n\n" + display_thinking[-half:]
         console.print(Panel(
-            Text(display_thinking, style="dim"),
+            Text(state.thinking_text, style="dim"),
             title="🧠 Thinking",
             border_style="blue",
         ))
@@ -237,16 +266,12 @@ def display_final_results(
 
     # 显示最终响应
     if state.response_text:
-        if show_response_panel:
-            console.print(Panel(
-                Markdown(state.response_text),
-                title="💬 Response",
-                border_style="green",
-            ))
-        else:
-            console.print(f"\n[bold blue]Assistant:[/bold blue]")
-            console.print(Markdown(state.response_text))
-            console.print()
+        console.print("Assistant:")
+        console.print(Panel(
+            Markdown(state.response_text),
+            title="Assistant",
+            border_style="green",
+        ))
 
 
 def format_tool_result(name: str, content: str, max_length: int = 800, compact: bool = False) -> list:
@@ -349,6 +374,7 @@ def create_streaming_display(
     response_text: str = "",
     tool_calls: list = None,
     tool_results: list = None,
+    retrieval_results: list = None,
     is_thinking: bool = False,
     is_responding: bool = False,
     is_waiting: bool = False,
@@ -373,6 +399,7 @@ def create_streaming_display(
     elements = []
     tool_calls = tool_calls or []
     tool_results = tool_results or []
+    retrieval_results = retrieval_results or []
 
     # 判断是否有工具正在执行中
     is_tool_executing = len(tool_calls) > len(tool_results)
@@ -383,17 +410,38 @@ def create_streaming_display(
         elements.append(spinner)
         return Group(*elements)
 
+    # Retrieval 面板（在 Thinking 之前展示）
+    if retrieval_results:
+        md_lines = [f"**检索到 {len(retrieval_results)} 个相关片段**\n"]
+        for i, r in enumerate(retrieval_results, 1):
+            h1 = r.get("h1_title", "")
+            h2 = r.get("h2_title", "")
+            content = r.get("content", "")
+            score = r.get("fused_score", 0)
+            title_parts = [p for p in [h1, h2] if p]
+            title = " > ".join(title_parts) if h1 else "未知来源"
+            # 截取内容预览（前120字符）
+            preview = content[:120].replace("\n", " ")
+            if len(content) > 120:
+                preview += "..."
+            md_lines.append(f"### {i}. {title}")
+            md_lines.append(f"- **Score**: {score:.4f}")
+            md_lines.append(f"- {preview}\n")
+        retrieval_md = "\n".join(md_lines)
+        elements.append(Panel(
+            Markdown(retrieval_md),
+            title="🔍 Retrieval",
+            border_style="cyan",
+            padding=(0, 1),
+        ))
+
     # Thinking 面板
     if thinking_text:
         thinking_title = "🧠 Thinking"
         if is_thinking:
             thinking_title += " ..."
-        # 限制显示长度，保留最新内容
-        display_thinking = thinking_text
-        if len(display_thinking) > DisplayLimits.THINKING_STREAM:
-            display_thinking = "..." + display_thinking[-DisplayLimits.THINKING_STREAM:]
         elements.append(Panel(
-            Text(display_thinking, style="dim"),
+            Text(thinking_text, style="dim"),
             title=thinking_title,
             border_style="blue",
             padding=(0, 1),
@@ -533,6 +581,161 @@ def cmd_show_prompt():
     console.print(f"\n[dim]Skills discovered: {len(skills)}[/dim]")
     console.print(f"[dim]Estimated tokens: ~{token_estimate}[/dim]")
 
+def cmd_show_help():
+    """显示 help 信息"""
+    console.print("\n[bold cyan]Agent Command help...[/bold cyan]\n")
+
+    agent = LangChainSkillsAgent()
+    prompt = agent.get_system_prompt()
+
+    console.print(Panel(
+        Markdown(prompt),
+        title="help",
+        subtitle="command help",
+        border_style="green",
+    ))
+
+    # 统计信息
+    skills = agent.get_discovered_skills()
+    token_estimate = len(prompt) // 4  # 粗略估算
+
+    console.print(f"\n[dim]Agent Command: [/dim]")
+    console.print(f"[dim]/exit: 退出[/dim]")
+    console.print(f"[dim]/prompt: 显示 system prompt[/dim]")
+    console.print(f"[dim]/skills: 列出发现的 Skills[/dim]")
+    console.print(f"[dim]/upload: 上传md文件到向量数据库[/dim]")
+    console.print(f"[dim]/index: 为混合 RAG 索引目录中的所有 Markdown 文档。[/dim]")
+    console.print(f"[dim]/search: 使用 Qdrant + BM25 + RRF 融合执行混合搜索查询。[/dim]")
+    console.print(f"[dim]/rag: 进入 RAG 模式（混合搜索）[/dim]")
+
+
+def _handle_rag_search(
+    query: str,
+    pipeline: HybridRAGPipeline,
+    agent: LangChainSkillsAgent | None = None,
+    thread_id: str = "default",
+):
+    """RAG 模式搜索：检索 chunks 后通过 agent 流式输出."""
+    try:
+        with Live(Spinner("dots", text=" 正在检索知识库...", style="cyan"),
+                  console=console, refresh_per_second=10, transient=True) as live:
+            results = pipeline.search(query)
+            if not results:
+                live.stop()
+                console.print("[yellow]未找到相关结果。[/yellow]")
+                return
+        if agent is None:
+            # 无 agent 时回退到 search_and_answer
+            answer = pipeline.search_and_answer(query, include_citations=True)
+            if answer.text:
+                console.print(Markdown(answer.text))
+            if answer.sources:
+                console.print()
+                console.print("[dim]来源:[/dim]")
+                for src in answer.sources:
+                    title_parts = []
+                    if src.h1_title:
+                        title_parts.append(src.h1_title)
+                    if src.h2_title:
+                        title_parts.append(src.h2_title)
+                    title = " - ".join(title_parts) if title_parts else "未知来源"
+                    console.print(f"  [{src.index}] {title}")
+            return
+
+        # 有 agent 时：RAG chunks → agent stream_events 流式输出
+        console.print()
+        state = StreamState()
+
+        # 设置检索结果，使 Retrieval panel 在 Thinking 之前展示
+        from .stream.emitter import StreamEventEmitter
+        retrieval_event = StreamEventEmitter.retrieval(results, query)
+        state.handle_event(retrieval_event.data)
+
+        with Live(console=console, refresh_per_second=10, transient=False) as live:
+            live.update(create_streaming_display(**state.get_display_args()))
+
+            for event in agent.stream_events_with_rag(query, results, thread_id=thread_id):
+                event_type = state.handle_event(event)
+                live.update(create_streaming_display(**state.get_display_args()))
+                if event_type in ("tool_call", "tool_result"):
+                    live.refresh()
+
+        display_final_results(
+            state,
+            thinking_max_length=500,
+            tool_result_max_length=DisplayLimits.TOOL_RESULT_FINAL,
+            args_max_length=DisplayLimits.ARGS_FORMATTED,
+            show_thinking=False,
+            show_tools=False,
+        )
+
+    except RAGError as e:
+        console.print(f"[red]{format_rag_error(e)}[/red]")
+    except Exception as e:
+        console.print(f"[red]搜索出错: {e}[/red]")
+
+
+def _handle_rag_upload(user_input: str, pipeline: HybridRAGPipeline):
+    """RAG 模式上传文档."""
+    parts = user_input.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        console.print("[yellow]请指定文件路径: /upload <file_path>[/yellow]")
+        return
+
+    file_path = parts[1].strip()
+
+    # 文件预验证
+    if not os.path.isfile(file_path):
+        console.print(f"[red]文件不存在: {file_path}[/red]")
+        return
+    if not file_path.lower().endswith(".md"):
+        console.print("[red]仅支持 .md 文件[/red]")
+        return
+
+    # 上传
+    try:
+        result = pipeline.upload(file_path)
+        if result.status == "indexed":
+            console.print(f"[green]上传成功: {result.h1_title}[/green]")
+            console.print(f"  文档 ID: {result.doc_id}")
+            console.print(f"  分块数量: {result.chunk_count}")
+        else:
+            error_msg = result.error or "未知错误"
+            console.print(f"[red]上传失败: {error_msg}[/red]")
+    except (FileFormatError, FileSizeError, ParseError, RAGIndexError) as e:
+        console.print(f"[red]上传失败: {format_rag_error(e)} ({e.error_code})[/red]")
+    except RAGError as e:
+        console.print(f"[red]{format_rag_error(e)}[/red]")
+    except Exception as e:
+        console.print(f"[red]上传出错: {e}[/red]")
+
+
+def _handle_rag_stats(pipeline: HybridRAGPipeline):
+    """RAG 模式查看统计."""
+    try:
+        stats = pipeline.get_stats()
+        console.print("[bold cyan]RAG 索引统计:[/bold cyan]")
+        console.print(f"  向量数量: {stats.get('vector_count', 0)}")
+        console.print(f"  BM25 文档数: {stats.get('bm25_count', 0)}")
+        console.print(f"  Qdrant 地址: {stats.get('qdrant_url', 'N/A')}")
+        console.print(f"  集合名称: {stats.get('collection', 'N/A')}")
+    except RAGError as e:
+        console.print(f"[red]{format_rag_error(e)}[/red]")
+    except Exception as e:
+        console.print(f"[red]获取统计信息出错: {e}[/red]")
+
+
+def _handle_rag_help():
+    """RAG 模式帮助."""
+    help_text = """[bold cyan]RAG 模式命令:[/bold cyan]
+  <查询内容>       - 执行混合搜索并生成带引用的答案
+  /upload <path>  - 上传 Markdown 文件到知识库
+  /stats          - 查看索引统计信息
+  /help           - 显示此帮助
+  /back           - 退出 RAG 模式
+  /exit           - 退出程序"""
+    console.print(help_text)
+
 
 def cmd_run(prompt: str, enable_thinking: bool = True):
     """
@@ -558,7 +761,7 @@ def cmd_run(prompt: str, enable_thinking: bool = True):
     try:
         state = StreamState()
 
-        with Live(console=console, refresh_per_second=10, transient=True) as live:
+        with Live(console=console, refresh_per_second=10, transient=False) as live:
             # 立即显示等待状态
             live.update(create_streaming_display(is_waiting=True))
 
@@ -580,7 +783,7 @@ def cmd_run(prompt: str, enable_thinking: bool = True):
             state,
             tool_result_max_length=1000,  # cmd_run 用较长的限制
             args_max_length=400,
-            show_response_panel=True,
+            show_thinking=False,
         )
 
     except Exception as e:
@@ -614,9 +817,13 @@ def cmd_interactive(enable_thinking: bool = True):
 
     thinking_status = "[green]enabled[/green]" if enable_thinking else "[dim]disabled[/dim]"
     console.print(f"[dim]Extended Thinking: {thinking_status}[/dim]")
-    console.print("[dim]Commands: /exit to quit, /skills to list skills, /prompt to show system prompt[/dim]\n")
+    console.print("[dim]Commands: /exit to quit, /rag to rag mode, /skills to list skills, /prompt to show system prompt, /help to show all command[/dim]\n")
 
     thread_id = "interactive"
+
+    # RAG 模式状态
+    rag_mode = False
+    rag_pipeline = None
 
     # 初始化 prompt_toolkit session（跨平台兼容路径）
     history_file = str(Path.home() / ".langchain_skills_history")
@@ -628,13 +835,57 @@ def cmd_interactive(enable_thinking: bool = True):
 
     while True:
         try:
+            # 根据模式切换提示符
+            if rag_mode:
+                prompt_text = HTML('<ansigreen><b>RAG:</b></ansigreen> ')
+            else:
+                prompt_text = HTML('<ansigreen><b>You:</b></ansigreen> ')
+
             # 使用 prompt_toolkit 替代 console.input，支持中文删除和历史记录
-            user_input = session.prompt(
-                HTML('<ansigreen><b>You:</b></ansigreen> ')
-            ).strip()
+            user_input = session.prompt(prompt_text).strip()
 
             if not user_input:
                 continue
+
+            # === RAG 模式命令分发 ===
+            if rag_mode:
+                # /exit: 退出程序
+                if user_input.lower() in ("/exit", "/quit", "/q"):
+                    console.print("[dim]Goodbye![/dim]")
+                    break
+
+                # /back: 退出 RAG 模式
+                if user_input.lower() == "/back":
+                    rag_mode = False
+                    agent.set_rag_mode(False)
+                    console.print("[green]已退出 RAG 模式，回到 Agent 模式。[/green]")
+                    continue
+
+                # /upload: 上传文档
+                if user_input.lower().startswith("/upload"):
+                    _handle_rag_upload(user_input, rag_pipeline)
+                    continue
+
+                # /stats: 查看统计
+                if user_input.lower() == "/stats":
+                    _handle_rag_stats(rag_pipeline)
+                    continue
+
+                # /help: RAG 帮助
+                if user_input.lower() == "/help":
+                    _handle_rag_help()
+                    continue
+
+                # 拦截 Agent 模式命令
+                if user_input.lower() in ("/skills", "/prompt"):
+                    console.print("[yellow]当前处于 RAG 模式，使用 /back 返回 Agent 模式。[/yellow]")
+                    continue
+
+                # 默认：执行 RAG 搜索
+                _handle_rag_search(user_input, rag_pipeline, agent=agent, thread_id=thread_id)
+                continue
+
+            # === Agent 模式命令分发 ===
 
             # 特殊命令
             if user_input.lower() in ("/exit", "/quit", "/q"):
@@ -649,12 +900,31 @@ def cmd_interactive(enable_thinking: bool = True):
                 cmd_show_prompt()
                 continue
 
+            if user_input.lower() == "/help":
+                cmd_show_help()
+                continue
+
+            # /rag: 进入 RAG 模式
+            if user_input.lower() == "/rag":
+                if rag_pipeline is None:
+                    console.print("[dim]正在初始化 RAG Pipeline...[/dim]")
+                    try:
+                        rag_pipeline = HybridRAGPipeline()
+                        console.print("[green]RAG Pipeline 初始化成功。[/green]")
+                    except Exception as e:
+                        console.print(f"[red]RAG Pipeline 初始化失败: {e}[/red]")
+                        continue
+                rag_mode = True
+                agent.set_rag_mode(True)
+                console.print("[green]已进入 RAG 模式。直接输入查询，/upload 上传文档，/help 查看帮助[/green]")
+                continue
+
             # 运行 agent（流式输出）
             console.print()
 
             state = StreamState()
 
-            with Live(console=console, refresh_per_second=10, transient=True) as live:
+            with Live(console=console, refresh_per_second=10, transient=False) as live:
                 # 立即显示等待状态
                 live.update(create_streaming_display(is_waiting=True))
 
@@ -670,7 +940,7 @@ def cmd_interactive(enable_thinking: bool = True):
                     if event_type in ("tool_call", "tool_result"):
                         live.refresh()
 
-            # 显示最终结果（交互模式：简化显示，不用 Panel 包裹响应）
+            # 显示最终结果（交互模式）
             display_final_results(
                 state,
                 thinking_max_length=500,  # 交互模式用较短的 thinking 显示
@@ -678,7 +948,6 @@ def cmd_interactive(enable_thinking: bool = True):
                 args_max_length=DisplayLimits.ARGS_FORMATTED,
                 show_thinking=False,
                 show_tools=False,
-                show_response_panel=False,  # 交互模式不用 Panel
             )
 
         except KeyboardInterrupt:
