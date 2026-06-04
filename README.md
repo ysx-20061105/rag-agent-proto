@@ -10,6 +10,8 @@
 - **Hybrid RAG**: Qdrant 向量搜索 + BM25 全文搜索，RRF 融合检索
 - **RAG 模式**: 知识库问答，支持文档上传、引用标注
 - **Web Demo**: React + FastAPI + SSE 实时交互
+- **记忆系统**: 短期记忆 + 长期记忆，支持记忆提取、降级、遗忘策略
+- **上下文工程**: 动态系统提示词、记忆注入、工具访问记忆
 
 ## 快速开始
 
@@ -168,6 +170,124 @@ Query Rewrite (LLM) → 多个查询变体
 | `QDRANT_COLLECTION` | hybrid_rag_chunks | 集合名称 |
 | `EMBEDDING_MODEL` | sentence-transformers/all-MiniLM-L6-v2 | 嵌入模型 |
 
+## 记忆系统
+
+提供对话上下文记忆功能，支持短期记忆和长期记忆。
+
+### 架构
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                   MemoryManager                          │
+├─────────────────────────────────────────────────────────┤
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐    │
+│  │ ShortTerm   │  │  LongTerm   │  │  Forgetting  │    │
+│  │  Memory     │  │  Memory     │  │  Strategy    │    │
+│  │ (进程内存)   │  │ (SQLite)    │  │ (混合策略)   │    │
+│  └─────────────┘  └─────────────┘  └─────────────┘    │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 功能
+
+| 功能 | 描述 |
+|------|------|
+| **短期记忆** | 基于进程内存的会话级记忆，支持最大消息数限制 |
+| **长期记忆** | 基于 SQLite 的持久化记忆，支持跨会话保留 |
+| **记忆提取** | 自动提取对话摘要、用户偏好、重要事实 |
+| **记忆降级** | 新会话开始时加载相关长期记忆 |
+| **遗忘策略** | 混合策略（时间衰减 + 访问频率 + 重要性评分） |
+
+### 使用示例
+
+```python
+from langchain_skills import LangChainSkillsAgent
+
+# 创建带记忆的Agent
+agent = LangChainSkillsAgent(enable_memory=True)
+
+# 对话（自动记忆）
+result = agent.invoke("我喜欢Python", thread_id="session-1")
+result = agent.invoke("请用我常用的语言回复", thread_id="session-1")
+
+# 结束会话（触发记忆提取）
+agent.end_session("session-1")
+
+# 查看统计
+stats = agent.get_memory_stats()
+
+# 应用遗忘策略
+forgotten = agent.apply_forgetting()
+```
+
+### 记忆环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `MEMORY_DB_PATH` | ./memory.db | SQLite 数据库路径 |
+| `MEMORY_MAX_MESSAGES` | 50 | 短期记忆最大消息数 |
+| `MEMORY_DECAY_RATE` | 0.1 | 时间衰减率 |
+| `MEMORY_MAX_AGE_DAYS` | 30 | 最大保留天数 |
+| `MEMORY_AUTO_EXTRACT` | true | 是否自动提取 |
+| `MEMORY_EXTRACT_THRESHOLD` | 10 | 提取阈值（消息数） |
+
+## 上下文工程
+
+统一管理提示词、记忆、工具，动态构建上下文。
+
+### 架构
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                   ContextManager                        │
+├─────────────────────────────────────────────────────────┤
+│  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐    │
+│  │ PromptBuilder│  │ MemoryManager│  │   Tools     │    │
+│  │  (动态提示词) │  │  (记忆注入)   │  │ (读写记忆)  │    │
+│  └─────────────┘  └─────────────┘  └─────────────┘    │
+├─────────────────────────────────────────────────────────┤
+│  build_context(session_id, user_message) → Context      │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 功能
+
+| 功能 | 描述 |
+|------|------|
+| **动态系统提示词** | 每次调用时构建，包含记忆摘要 |
+| **记忆注入** | 将相关长期记忆注入到消息列表 |
+| **工具访问记忆** | `search_memory` 和 `save_memory` 工具 |
+
+### 工具
+
+| 工具 | 描述 |
+|------|------|
+| `search_memory(query, memory_type)` | 搜索历史记忆 |
+| `save_memory(content, memory_type, importance)` | 保存记忆 |
+
+### 使用示例
+
+```python
+from langchain_skills import LangChainSkillsAgent, ContextConfig
+
+# 创建带上下文工程的Agent
+config = ContextConfig(
+    enable_memory_injection=True,
+    max_memory_tokens=2000,
+)
+agent = LangChainSkillsAgent(enable_memory=True, context_config=config)
+
+# 对话（自动注入记忆）
+result = agent.invoke("我喜欢Python", thread_id="session-1")
+```
+
+### 上下文环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `CONTEXT_ENABLE_MEMORY_INJECTION` | true | 是否注入记忆 |
+| `CONTEXT_MAX_MEMORY_TOKENS` | 2000 | 记忆最大token数 |
+
 
 ## 项目结构
 
@@ -175,7 +295,7 @@ Query Rewrite (LLM) → 多个查询变体
 src/langchain_skills/
 ├── agent.py              # Agent 核心 (Extended Thinking, RAG 模式切换)
 ├── cli.py                # CLI 入口 (流式输出, 命令路由)
-├── tools.py              # 工具定义 (load_skill, bash, read_file, write_file, ...)
+├── tools.py              # 工具定义 (load_skill, bash, read_file, write_file, search_memory, save_memory)
 ├── skill_loader.py       # Skills 发现和 YAML frontmatter 解析
 ├── web_api.py            # FastAPI Web API
 ├── stream/               # 流式处理模块
@@ -183,6 +303,16 @@ src/langchain_skills/
 │   ├── tracker.py        # 工具调用追踪（增量 JSON）
 │   ├── formatter.py      # 结果格式化
 │   └── utils.py          # 工具函数
+├── memory/               # 记忆系统模块
+│   ├── models.py         # 数据模型 (Memory, Message, SessionMetadata)
+│   ├── config.py         # 配置管理
+│   ├── short_term.py     # 短期记忆 (进程内存)
+│   ├── long_term.py      # 长期记忆 (SQLite)
+│   └── memory_manager.py # 记忆管理器 (核心协调器)
+├── context/              # 上下文工程模块
+│   ├── types.py          # 数据类型定义
+│   ├── prompt.py         # 系统提示词管理
+│   └── manager.py        # 上下文管理器
 └── rag/                  # Hybrid RAG 模块
     ├── pipeline.py       # RAG Pipeline 编排
     ├── chunker.py        # Markdown H2 切块器
@@ -205,11 +335,13 @@ tests/
 ├── test_stream.py        # 流式处理测试
 ├── test_cli.py           # CLI 测试
 ├── test_tools.py         # 工具测试
-├── unit/                 # RAG 单元测试
+├── unit/                 # 单元测试
 │   ├── test_chunker.py
 │   ├── test_fusion.py
-│   └── test_citation.py
-└── integration/          # RAG 集成测试
+│   ├── test_citation.py
+│   ├── test_memory.py    # 记忆系统测试
+│   └── test_context.py   # 上下文工程测试
+└── integration/          # 集成测试
     └── test_rag_pipeline.py
 ```
 
@@ -223,6 +355,12 @@ tests/
 | `CLAUDE_MODEL` | 模型名称 | claude-sonnet-4-5-20250929 |
 | `MAX_TOKENS` | 最大 tokens | 16000 |
 | `SKILLS_DEBUG` | 调试模式 | false |
+| `MEMORY_DB_PATH` | SQLite 数据库路径 | ./memory.db |
+| `MEMORY_MAX_MESSAGES` | 短期记忆最大消息数 | 50 |
+| `MEMORY_DECAY_RATE` | 时间衰减率 | 0.1 |
+| `MEMORY_MAX_AGE_DAYS` | 最大保留天数 | 30 |
+| `MEMORY_AUTO_EXTRACT` | 是否自动提取 | true |
+| `MEMORY_EXTRACT_THRESHOLD` | 提取阈值（消息数） | 10 |
 
 ## 参考文档
 

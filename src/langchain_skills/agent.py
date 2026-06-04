@@ -15,6 +15,7 @@ LangChain Skills Agent 主体
 - 事件级流式输出 (thinking / text / tool_call / tool_result)
 """
 
+import logging
 import os
 from pathlib import Path
 from typing import Optional, Iterator
@@ -29,6 +30,13 @@ from .skill_loader import SkillLoader
 from .tools import ALL_TOOLS, SkillAgentContext
 from .stream import StreamEventEmitter, ToolCallTracker, is_success, DisplayLimits
 from .rag.models import FusedResult
+from .memory import MemoryManager, MemoryConfig
+from .context import ContextManager, ContextConfig
+from .logger import setup_logging, get_context_logger
+
+# 初始化日志
+logger = logging.getLogger(__name__)
+context_logger = get_context_logger()
 
 
 # 加载环境变量（override=True 确保 .env 文件覆盖系统环境变量）
@@ -105,6 +113,9 @@ class LangChainSkillsAgent:
         temperature: Optional[float] = None,
         enable_thinking: bool = True,
         thinking_budget: int = DEFAULT_THINKING_BUDGET,
+        enable_memory: bool = True,
+        memory_config: Optional[MemoryConfig] = None,
+        context_config: Optional[ContextConfig] = None,
     ):
         """
         初始化 Agent
@@ -117,7 +128,14 @@ class LangChainSkillsAgent:
             temperature: 温度参数 (启用 thinking 时强制为 1.0)
             enable_thinking: 是否启用 Extended Thinking
             thinking_budget: thinking 的 token 预算
+            enable_memory: 是否启用记忆系统
+            memory_config: 记忆系统配置
+            context_config: 上下文工程配置
         """
+        # 初始化日志
+        setup_logging()
+        logger.info("初始化 LangChainSkillsAgent")
+
         # thinking 配置
         self.enable_thinking = enable_thinking
         self.thinking_budget = thinking_budget
@@ -137,10 +155,24 @@ class LangChainSkillsAgent:
         # Level 1: 构建 system prompt（将 Skills 元数据注入）
         self.system_prompt = self._build_system_prompt()
 
-        # 创建上下文（供 tools 使用）
+        # 初始化记忆系统
+        self.memory_manager = None
+        if enable_memory:
+            self.memory_manager = MemoryManager(memory_config)
+            logger.info("记忆系统已启用")
+
+        # 创建上下文（供 tools 使用，包含 memory_manager）
         self.context = SkillAgentContext(
             skill_loader=self.skill_loader,
             working_directory=self.working_directory,
+            memory_manager=self.memory_manager,
+        )
+
+        # 初始化上下文管理器
+        self.context_manager = ContextManager(
+            memory_manager=self.memory_manager,
+            skill_loader=self.skill_loader,
+            config=context_config,
         )
 
         # 创建 LangChain Agent
@@ -273,13 +305,35 @@ When a user request matches a skill's description, use the load_skill tool to ge
         Returns:
             Agent 响应
         """
+        logger.info(f"调用 Agent: session={thread_id}, message={message[:50]}...")
+        context_logger.log_agent_call(thread_id, message)
+
         config = {"configurable": {"thread_id": thread_id}}
 
+        # 记忆系统：添加用户消息
+        if self.memory_manager:
+            self.memory_manager.add_message(thread_id, "user", message)
+
+        # 使用上下文管理器构建上下文（动态提示词 + 记忆注入）
+        base_messages = [{"role": "user", "content": message}]
+        ctx = self.context_manager.build_context(
+            session_id=thread_id,
+            user_message=message,
+            base_messages=base_messages,
+        )
+
         result = self.agent.invoke(
-            {"messages": [{"role": "user", "content": message}]},
+            {"messages": ctx.messages},
             config=config,
             context=self.context,
         )
+
+        # 记忆系统：保存AI响应
+        if self.memory_manager:
+            response = self.get_last_response(result)
+            if response:
+                self.memory_manager.add_message(thread_id, "assistant", response)
+                context_logger.log_agent_call(thread_id, message, len(response))
 
         return result
 
@@ -320,6 +374,9 @@ When a user request matches a skill's description, use the load_skill tool to ge
             - {"type": "tool_result", "name": "...", "content": "...", "success": bool} - 工具结果
             - {"type": "done", "response": "..."} - 完成标记，包含完整响应
         """
+        logger.info(f"流式调用 Agent: session={thread_id}, message={message[:50]}...")
+        context_logger.log_agent_call(thread_id, message)
+
         config = {"configurable": {"thread_id": thread_id}}
         emitter = StreamEventEmitter()
         tracker = ToolCallTracker()
@@ -327,10 +384,25 @@ When a user request matches a skill's description, use the load_skill tool to ge
         full_response = ""
         debug = os.getenv("SKILLS_DEBUG", "").lower() in ("1", "true", "yes")
 
+        # 记忆系统：添加用户消息
+        if self.memory_manager:
+            self.memory_manager.add_message(thread_id, "user", message)
+
+        # 使用上下文管理器构建上下文（动态提示词 + 记忆注入）
+        base_messages = [{"role": "user", "content": message}]
+        ctx = self.context_manager.build_context(
+            session_id=thread_id,
+            user_message=message,
+            base_messages=base_messages,
+        )
+        logger.info(f"系统提示词：{ctx.system_prompt}")
+        logger.info(f"记忆上下文：{ctx.memory_context}")
+        logger.info(f"上下文：{ctx.messages}")
+
         # 使用 messages 模式获取 token 级流式
         try:
             for event in self.agent.stream(
-                {"messages": [{"role": "user", "content": message}]},
+                {"messages": ctx.messages},
                 config=config,
                 context=self.context,
                 stream_mode="messages",
@@ -383,6 +455,13 @@ When a user request matches a skill's description, use the load_skill tool to ge
             # 发送错误事件让用户知道发生了什么
             yield emitter.error(str(e)).data
             raise
+
+        # 记忆系统：保存AI响应
+        if self.memory_manager and full_response:
+            self.memory_manager.add_message(thread_id, "assistant", full_response)
+            context_logger.log_agent_call(thread_id, message, len(full_response))
+
+        logger.info(f"流式调用完成: session={thread_id}, response_length={len(full_response)}")
 
         # 发送完成事件
         yield emitter.done(full_response).data
@@ -594,6 +673,38 @@ When a user request matches a skill's description, use the load_skill tool to ge
                     return "\n".join(text_parts)
         return ""
 
+    def end_session(self, thread_id: str) -> None:
+        """
+        结束会话，触发记忆提取
+
+        Args:
+            thread_id: 会话 ID
+        """
+        if self.memory_manager:
+            self.memory_manager.end_session(thread_id)
+
+    def get_memory_stats(self) -> dict:
+        """
+        获取记忆统计信息
+
+        Returns:
+            统计信息字典
+        """
+        if self.memory_manager:
+            return self.memory_manager.get_memory_stats()
+        return {"short_term_sessions": 0, "long_term_memories": 0}
+
+    def apply_forgetting(self) -> int:
+        """
+        应用遗忘策略
+
+        Returns:
+            清理的记忆数量
+        """
+        if self.memory_manager:
+            return self.memory_manager.apply_forgetting()
+        return 0
+
 
 def create_skills_agent(
     model: Optional[str] = None,
@@ -601,6 +712,9 @@ def create_skills_agent(
     working_directory: Optional[Path] = None,
     enable_thinking: bool = True,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
+    enable_memory: bool = True,
+    memory_config: Optional[MemoryConfig] = None,
+    context_config: Optional[ContextConfig] = None,
 ) -> LangChainSkillsAgent:
     """
     便捷函数：创建 Skills Agent
@@ -611,6 +725,9 @@ def create_skills_agent(
         working_directory: 工作目录
         enable_thinking: 是否启用 Extended Thinking
         thinking_budget: thinking 的 token 预算
+        enable_memory: 是否启用记忆系统
+        memory_config: 记忆系统配置
+        context_config: 上下文工程配置
 
     Returns:
         配置好的 LangChainSkillsAgent 实例
@@ -621,4 +738,7 @@ def create_skills_agent(
         working_directory=working_directory,
         enable_thinking=enable_thinking,
         thinking_budget=thinking_budget,
+        enable_memory=enable_memory,
+        memory_config=memory_config,
+        context_config=context_config,
     )

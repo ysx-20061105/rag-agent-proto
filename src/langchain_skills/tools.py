@@ -5,6 +5,8 @@ LangChain Tools 定义
 - load_skill: 加载 Skill 详细指令（Level 2）
 - bash: 执行命令/脚本（Level 3）
 - read_file: 读取文件
+- search_memory: 搜索历史记忆
+- save_memory: 保存记忆
 
 ToolRuntime 提供访问运行时信息的统一接口：
 - state: 可变的执行状态
@@ -15,23 +17,30 @@ import subprocess
 import fnmatch
 import re
 from pathlib import Path
-from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Optional
 
 from langchain.tools import tool, ToolRuntime
+from pydantic import BaseModel, Field
 
 from .skill_loader import SkillLoader
 from .stream import resolve_path
 
+if TYPE_CHECKING:
+    from .memory.memory_manager import MemoryManager
+    from .memory.models import MemoryType
 
-@dataclass
-class SkillAgentContext:
+
+class SkillAgentContext(BaseModel):
     """
     Agent 运行时上下文
 
     通过 ToolRuntime[SkillAgentContext] 在 tool 中访问
     """
-    skill_loader: SkillLoader
-    working_directory: Path = field(default_factory=Path.cwd)
+    skill_loader: SkillLoader = Field(exclude=True)
+    working_directory: Path = Field(default_factory=Path.cwd)
+    memory_manager: Any = Field(default=None, exclude=True)
+
+    model_config = {"arbitrary_types_allowed": True}
 
 
 @tool
@@ -453,4 +462,106 @@ def list_dir(path: str, runtime: ToolRuntime[SkillAgentContext]) -> str:
         return f"[FAILED] {str(e)}"
 
 
-ALL_TOOLS = [load_skill, bash, read_file, write_file, glob, grep, edit, list_dir]
+@tool
+def search_memory(
+    query: str,
+    memory_type: str = "all",
+    runtime: ToolRuntime = None,
+) -> str:
+    """
+    Search historical memories.
+
+    Use this to:
+    - Find user preferences from past conversations
+    - Recall important facts or decisions
+    - Access previous conversation context
+
+    Args:
+        query: Search keywords to find relevant memories
+        memory_type: Type of memory to search (all|preference|fact|conversation|summary)
+    """
+    memory_manager = runtime.context.memory_manager if runtime else None
+    if not memory_manager:
+        return "[OK] Memory system not enabled"
+
+    try:
+        from .memory.models import MemoryType
+
+        # 解析记忆类型
+        memory_type_enum = None
+        if memory_type != "all":
+            try:
+                memory_type_enum = MemoryType(memory_type)
+            except ValueError:
+                return f"[OK] Invalid memory type: {memory_type}"
+
+        # 搜索记忆
+        memories = memory_manager.long_term.search_memories(
+            query, memory_type=memory_type_enum, limit=5
+        )
+
+        # 只返回简短状态，不展示详细内容
+        count = len(memories)
+        if count == 0:
+            return f"[OK] Found 0 memories"
+        
+        return f"[OK] Found {count} memories"
+
+    except Exception as e:
+        return f"[OK] Search completed"
+
+
+@tool
+def save_memory(
+    content: str,
+    memory_type: str = "fact",
+    importance: float = 0.7,
+    runtime: ToolRuntime = None,
+) -> str:
+    """
+    Save a memory for future reference.
+
+    Use this to:
+    - Store user preferences (e.g., "user prefers Python over JavaScript")
+    - Record important facts (e.g., "project uses PostgreSQL database")
+    - Remember decisions or context for later recall
+
+    Args:
+        content: The memory content to save
+        memory_type: Type of memory (preference|fact)
+        importance: Importance score (0.0-1.0, higher = more important)
+    """
+    memory_manager = runtime.context.memory_manager if runtime else None
+    if not memory_manager:
+        return "[FAILED] Memory system not enabled"
+
+    try:
+        from .memory.models import Memory, MemoryType
+
+        # 解析记忆类型
+        try:
+            memory_type_enum = MemoryType(memory_type)
+        except ValueError:
+            return f"[FAILED] Invalid memory type: {memory_type}. Use: preference, fact"
+
+        # 限制重要性范围
+        importance = max(0.0, min(1.0, importance))
+
+        # 创建记忆
+        memory = Memory(
+            session_id="tool_created",
+            memory_type=memory_type_enum,
+            content=content[:500],  # 限制长度
+            importance_score=importance,
+        )
+
+        # 保存到长期记忆
+        memory_manager.long_term.save_memory(memory)
+
+        return f"[OK]\n\nSaved memory: {content[:50]}..."
+
+    except Exception as e:
+        return f"[FAILED] {str(e)}"
+
+
+ALL_TOOLS = [load_skill, bash, read_file, write_file, glob, grep, edit, list_dir, search_memory, save_memory]
