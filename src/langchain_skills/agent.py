@@ -17,8 +17,12 @@ LangChain Skills Agent 主体
 
 import logging
 import os
+import warnings
 from pathlib import Path
 from typing import Optional, Iterator
+
+# 抑制 Pydantic 序列化警告
+warnings.filterwarnings("ignore", message=".*Pydantic serializer warnings.*")
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
