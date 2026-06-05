@@ -142,10 +142,10 @@ class TestContextManager:
             # 验证记忆上下文被注入到消息列表中
             assert ctx.metadata.has_memory_context is True
             assert "用户喜欢Python编程" in ctx.memory_context
-            # 验证消息列表中包含记忆上下文
-            memory_msg = [m for m in ctx.messages if m.get("role") == "system"]
-            assert len(memory_msg) > 0
-            assert "用户喜欢Python编程" in memory_msg[0]["content"]
+            # 验证消息列表中包含记忆上下文（作为用户消息前缀）
+            user_msg = [m for m in ctx.messages if m.get("role") == "user"]
+            assert len(user_msg) > 0
+            assert "用户喜欢Python编程" in user_msg[0]["content"]
 
             memory_manager.close()
 
@@ -161,11 +161,11 @@ class TestContextManager:
 
         injected = manager._inject_memory(messages, memory_context)
 
-        # 记忆应该在第一条用户消息前
+        # 记忆应该作为用户消息的前缀注入
         assert injected[0]["role"] == "assistant"
-        assert injected[1]["role"] == "system"
-        assert injected[1]["content"] == memory_context
-        assert injected[2]["role"] == "user"
+        assert injected[1]["role"] == "user"
+        assert memory_context in injected[1]["content"]
+        assert "new message" in injected[1]["content"]
 
 
 class TestContextManagerIntegration:
@@ -209,6 +209,10 @@ class TestContextManagerIntegration:
             # 验证记忆上下文被注入到消息列表
             assert ctx.metadata.has_memory_context is True
             assert "用户偏好Python" in ctx.memory_context
+            # 验证消息列表中包含记忆上下文（作为用户消息的前缀）
+            user_msg = [m for m in ctx.messages if m.get("role") == "user"]
+            assert len(user_msg) > 0
+            assert "用户偏好Python" in user_msg[0]["content"]
             assert ctx.metadata.session_id == "session-1"
 
             memory_manager.close()

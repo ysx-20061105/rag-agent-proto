@@ -179,7 +179,8 @@ class ContextManager:
     ) -> List[Dict[str, Any]]:
         """将记忆注入到消息列表.
 
-        策略：在第一条用户消息前注入记忆上下文。
+        策略：将记忆上下文作为第一条用户消息的前缀注入。
+        避免使用 system 消息，防止与 LangGraph 的消息历史冲突。
 
         Args:
             messages: 原始消息列表
@@ -196,19 +197,21 @@ class ContextManager:
         memory_inserted = False
 
         for msg in messages:
-            # 在第一条用户消息前注入记忆
+            # 将记忆上下文作为第一条用户消息的前缀
             if not memory_inserted and msg.get("role") == "user":
+                original_content = msg.get("content", "")
                 injected_messages.append({
-                    "role": "system",
-                    "content": memory_context,
+                    "role": "user",
+                    "content": f"{memory_context}\n\n{original_content}",
                 })
                 memory_inserted = True
-            injected_messages.append(msg)
+            else:
+                injected_messages.append(msg)
 
-        # 如果没有用户消息，在末尾注入
+        # 如果没有用户消息，在末尾添加
         if not memory_inserted:
             injected_messages.append({
-                "role": "system",
+                "role": "user",
                 "content": memory_context,
             })
 
