@@ -104,36 +104,18 @@ class ContextManager:
     def _get_memory_summary(self, session_id: str) -> str:
         """获取记忆摘要（用于系统提示词）.
 
-        包含用户偏好和重要事实。
+        注意：用户信息已通过记忆上下文注入到消息列表中，
+        不再添加到系统提示词中，避免重复。
 
         Args:
             session_id: 会话ID
 
         Returns:
-            记忆摘要字符串
+            记忆摘要字符串（当前返回空）
         """
-        if not self.memory_manager:
-            return ""
-
-        parts = []
-
-        # 获取用户偏好
-        preferences = self.memory_manager.long_term.search_memories(
-            "", memory_type=MemoryType.PREFERENCE, limit=5
-        )
-        if preferences:
-            pref_texts = [p.content[:80] for p in preferences]
-            parts.append("用户偏好：" + "；".join(pref_texts))
-
-        # 获取重要事实
-        facts = self.memory_manager.long_term.search_memories(
-            "", memory_type=MemoryType.FACT, limit=5
-        )
-        if facts:
-            fact_texts = [f.content[:80] for f in facts]
-            parts.append("已知事实：" + "；".join(fact_texts))
-
-        return "\n".join(parts)
+        # 用户信息已通过 _get_memory_context 注入到消息列表
+        # 不再在系统提示词中重复
+        return ""
 
     def _get_memory_context(self, session_id: str, user_message: str) -> str:
         """获取记忆上下文（用于消息注入）.

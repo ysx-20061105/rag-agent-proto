@@ -139,11 +139,13 @@ class TestContextManager:
                 base_messages=base_messages,
             )
 
-            # 验证记忆摘要被注入到系统提示词
-            assert "用户喜欢Python编程" in ctx.system_prompt
-            # 验证记忆上下文被注入到消息（如果有相关记忆）
-            # 注意：搜索可能找不到，因为空查询可能不匹配
-            # 但系统提示词中的记忆摘要应该存在
+            # 验证记忆上下文被注入到消息列表中
+            assert ctx.metadata.has_memory_context is True
+            assert "用户喜欢Python编程" in ctx.memory_context
+            # 验证消息列表中包含记忆上下文
+            memory_msg = [m for m in ctx.messages if m.get("role") == "system"]
+            assert len(memory_msg) > 0
+            assert "用户喜欢Python编程" in memory_msg[0]["content"]
 
             memory_manager.close()
 
@@ -204,8 +206,9 @@ class TestContextManagerIntegration:
                 base_messages=base_messages,
             )
 
-            # 验证
-            assert "用户偏好Python" in ctx.system_prompt
+            # 验证记忆上下文被注入到消息列表
+            assert ctx.metadata.has_memory_context is True
+            assert "用户偏好Python" in ctx.memory_context
             assert ctx.metadata.session_id == "session-1"
 
             memory_manager.close()
