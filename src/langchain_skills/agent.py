@@ -318,8 +318,11 @@ When a user request matches a skill's description, use the load_skill tool to ge
         if self.memory_manager:
             self.memory_manager.add_message(thread_id, "user", message)
 
+        # 从 checkpointer 获取历史消息
+        history_messages = self._get_history_messages(thread_id)
+
         # 使用上下文管理器构建上下文（动态提示词 + 记忆注入）
-        base_messages = [{"role": "user", "content": message}]
+        base_messages = history_messages + [{"role": "user", "content": message}]
         ctx = self.context_manager.build_context(
             session_id=thread_id,
             user_message=message,
@@ -340,6 +343,33 @@ When a user request matches a skill's description, use the load_skill tool to ge
                 context_logger.log_agent_call(thread_id, message, len(response))
 
         return result
+
+    def _get_history_messages(self, thread_id: str) -> list:
+        """从 checkpointer 获取历史消息.
+
+        Args:
+            thread_id: 会话 ID
+
+        Returns:
+            历史消息列表
+        """
+        try:
+            # 获取 checkpointer 中的状态
+            checkpoint = self.agent.checkpointer.get(
+                {"configurable": {"thread_id": thread_id}}
+            )
+            if checkpoint and "messages" in checkpoint:
+                messages = []
+                for msg in checkpoint["messages"]:
+                    if hasattr(msg, "type"):
+                        if msg.type == "human":
+                            messages.append({"role": "user", "content": msg.content})
+                        elif msg.type == "ai":
+                            messages.append({"role": "assistant", "content": msg.content})
+                return messages[-10:]  # 只保留最近10条消息，避免上下文过长
+        except Exception as e:
+            logger.debug(f"获取历史消息失败: {e}")
+        return []
 
     def stream(self, message: str, thread_id: str = "default") -> Iterator[dict]:
         """
@@ -392,8 +422,11 @@ When a user request matches a skill's description, use the load_skill tool to ge
         if self.memory_manager:
             self.memory_manager.add_message(thread_id, "user", message)
 
+        # 从 checkpointer 获取历史消息
+        history_messages = self._get_history_messages(thread_id)
+
         # 使用上下文管理器构建上下文（动态提示词 + 记忆注入）
-        base_messages = [{"role": "user", "content": message}]
+        base_messages = history_messages + [{"role": "user", "content": message}]
         ctx = self.context_manager.build_context(
             session_id=thread_id,
             user_message=message,
