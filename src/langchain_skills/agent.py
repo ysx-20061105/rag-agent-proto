@@ -28,7 +28,6 @@ from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
 from langchain_core.messages import AIMessage, AIMessageChunk
-from langgraph.checkpoint.memory import InMemorySaver
 
 from .skill_loader import SkillLoader
 from .tools import ALL_TOOLS, SkillAgentContext
@@ -269,7 +268,6 @@ When a user request matches a skill's description, use the load_skill tool to ge
             tools=ALL_TOOLS,
             system_prompt=self.system_prompt,
             context_schema=SkillAgentContext,
-            checkpointer=InMemorySaver(),
         )
 
         return agent
@@ -312,26 +310,18 @@ When a user request matches a skill's description, use the load_skill tool to ge
         logger.info(f"调用 Agent: session={thread_id}, message={message[:50]}...")
         context_logger.log_agent_call(thread_id, message)
 
-        config = {"configurable": {"thread_id": thread_id}}
-
         # 记忆系统：添加用户消息
         if self.memory_manager:
             self.memory_manager.add_message(thread_id, "user", message)
 
-        # 从 checkpointer 获取历史消息
-        history_messages = self._get_history_messages(thread_id)
-
-        # 使用上下文管理器构建上下文（动态提示词 + 记忆注入）
-        base_messages = history_messages + [{"role": "user", "content": message}]
+        # 使用上下文管理器构建完整上下文（包含历史消息）
         ctx = self.context_manager.build_context(
             session_id=thread_id,
             user_message=message,
-            base_messages=base_messages,
         )
 
         result = self.agent.invoke(
             {"messages": ctx.messages},
-            config=config,
             context=self.context,
         )
 
@@ -344,33 +334,6 @@ When a user request matches a skill's description, use the load_skill tool to ge
 
         return result
 
-    def _get_history_messages(self, thread_id: str) -> list:
-        """从 checkpointer 获取历史消息.
-
-        Args:
-            thread_id: 会话 ID
-
-        Returns:
-            历史消息列表
-        """
-        try:
-            # 获取 checkpointer 中的状态
-            checkpoint = self.agent.checkpointer.get(
-                {"configurable": {"thread_id": thread_id}}
-            )
-            if checkpoint and "messages" in checkpoint:
-                messages = []
-                for msg in checkpoint["messages"]:
-                    if hasattr(msg, "type"):
-                        if msg.type == "human":
-                            messages.append({"role": "user", "content": msg.content})
-                        elif msg.type == "ai":
-                            messages.append({"role": "assistant", "content": msg.content})
-                return messages[-10:]  # 只保留最近10条消息，避免上下文过长
-        except Exception as e:
-            logger.debug(f"获取历史消息失败: {e}")
-        return []
-
     def stream(self, message: str, thread_id: str = "default") -> Iterator[dict]:
         """
         流式调用 Agent (state 级别)
@@ -382,11 +345,8 @@ When a user request matches a skill's description, use the load_skill tool to ge
         Yields:
             流式响应块 (完整状态更新)
         """
-        config = {"configurable": {"thread_id": thread_id}}
-
         for chunk in self.agent.stream(
             {"messages": [{"role": "user", "content": message}]},
-            config=config,
             context=self.context,
             stream_mode="values",
         ):
@@ -411,7 +371,6 @@ When a user request matches a skill's description, use the load_skill tool to ge
         logger.info(f"流式调用 Agent: session={thread_id}, message={message[:50]}...")
         context_logger.log_agent_call(thread_id, message)
 
-        config = {"configurable": {"thread_id": thread_id}}
         emitter = StreamEventEmitter()
         tracker = ToolCallTracker()
 
@@ -422,15 +381,10 @@ When a user request matches a skill's description, use the load_skill tool to ge
         if self.memory_manager:
             self.memory_manager.add_message(thread_id, "user", message)
 
-        # 从 checkpointer 获取历史消息
-        history_messages = self._get_history_messages(thread_id)
-
-        # 使用上下文管理器构建上下文（动态提示词 + 记忆注入）
-        base_messages = history_messages + [{"role": "user", "content": message}]
+        # 使用上下文管理器构建完整上下文（包含历史消息）
         ctx = self.context_manager.build_context(
             session_id=thread_id,
             user_message=message,
-            base_messages=base_messages,
         )
         logger.info(f"系统提示词：{ctx.system_prompt}")
         logger.info(f"记忆上下文：{ctx.memory_context}")
@@ -440,7 +394,6 @@ When a user request matches a skill's description, use the load_skill tool to ge
         try:
             for event in self.agent.stream(
                 {"messages": ctx.messages},
-                config=config,
                 context=self.context,
                 stream_mode="messages",
             ):

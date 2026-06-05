@@ -31,11 +31,11 @@ class BuildContext:
 
     system_prompt: str  # 动态系统提示词
     memory_context: str  # 记忆上下文（用于注入消息）
-    messages: List[Dict[str, Any]]  # 注入后的消息列表
+    messages: List  # LangChain Message 列表
     metadata: ContextMetadata = field(default_factory=ContextMetadata)
 
-    def get_injected_messages(self) -> List[Dict[str, Any]]:
-        """获取注入后的消息列表."""
+    def get_injected_messages(self) -> List:
+        """获取消息列表."""
         return self.messages
 
     def to_dict(self) -> Dict[str, Any]:
@@ -43,7 +43,7 @@ class BuildContext:
         return {
             "system_prompt": self.system_prompt,
             "memory_context": self.memory_context,
-            "messages": self.messages,
+            "messages": [str(msg) for msg in self.messages],  # 转换为字符串表示
             "metadata": {
                 "session_id": self.metadata.session_id,
                 "memory_count": self.metadata.memory_count,

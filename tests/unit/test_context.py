@@ -98,16 +98,14 @@ class TestContextManager:
     def test_build_context_without_memory(self):
         """测试无记忆时构建上下文."""
         manager = ContextManager(memory_manager=None, skill_loader=None)
-        base_messages = [{"role": "user", "content": "hello"}]
 
         ctx = manager.build_context(
             session_id="session-1",
             user_message="hello",
-            base_messages=base_messages,
         )
 
         assert ctx.system_prompt is not None
-        assert ctx.messages == base_messages
+        assert len(ctx.messages) == 1  # 只有当前用户消息
         assert ctx.metadata.has_memory_context is False
 
     def test_build_context_with_memory(self):
@@ -132,11 +130,9 @@ class TestContextManager:
                 skill_loader=None,
             )
 
-            base_messages = [{"role": "user", "content": "请用Python写代码"}]
             ctx = manager.build_context(
                 session_id="session-1",
                 user_message="请用Python写代码",
-                base_messages=base_messages,
             )
 
             # 验证记忆摘要被注入到系统提示词
@@ -198,15 +194,15 @@ class TestContextManagerIntegration:
             )
 
             # 构建上下文
-            base_messages = [{"role": "user", "content": "请帮我写个脚本"}]
             ctx = manager.build_context(
                 session_id="session-1",
                 user_message="请帮我写个脚本",
-                base_messages=base_messages,
             )
 
             # 验证
             assert "用户偏好Python" in ctx.system_prompt
             assert ctx.metadata.session_id == "session-1"
+            # 验证历史消息被包含
+            assert len(ctx.messages) >= 2  # 至少有历史消息 + 当前消息
 
             memory_manager.close()

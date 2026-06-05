@@ -47,21 +47,21 @@ class ContextManager:
         self,
         session_id: str,
         user_message: str,
-        base_messages: List[Dict[str, Any]],
         rag_mode: bool = False,
     ) -> BuildContext:
         """构建完整上下文.
 
         流程：
-        1. 构建动态系统提示词（包含记忆摘要）
-        2. 获取相关长期记忆
-        3. 将记忆注入到消息列表
-        4. 返回完整上下文
+        1. 从 ShortTermMemory 获取对话历史
+        2. 构建动态系统提示词（包含记忆摘要）
+        3. 获取相关长期记忆
+        4. 将记忆注入到消息列表
+        5. 转换消息格式（dict → LangChain Message）
+        6. 返回完整上下文
 
         Args:
             session_id: 会话ID
             user_message: 用户消息
-            base_messages: 基础消息列表
             rag_mode: 是否使用 RAG 模式
 
         Returns:
@@ -69,7 +69,10 @@ class ContextManager:
         """
         logger.debug(f"构建上下文: session={session_id}, rag_mode={rag_mode}")
 
-        # 1. 动态构建系统提示词
+        # 1. 从短期记忆获取对话历史（最近20条）
+        history_messages = self._get_history_from_short_term(session_id)
+
+        # 2. 构建动态系统提示词
         memory_summary = self._get_memory_summary(session_id)
         system_prompt = self.prompt_builder.build(
             memory_summary=memory_summary,
@@ -77,13 +80,17 @@ class ContextManager:
         )
         logger.debug(f"系统提示词长度: {len(system_prompt)}")
 
-        # 2. 获取相关长期记忆
+        # 3. 获取相关长期记忆
         memory_context = self._get_memory_context(session_id, user_message)
 
-        # 3. 注入记忆到消息列表
+        # 4. 构建完整消息列表（历史 + 当前消息）
+        base_messages = history_messages + [{"role": "user", "content": user_message}]
         messages = self._inject_memory(base_messages, memory_context)
 
-        # 4. 构建元数据
+        # 5. 转换为 LangChain Message 格式
+        langchain_messages = self._convert_to_langchain_messages(messages)
+
+        # 6. 构建元数据
         metadata = self._build_metadata(session_id, memory_context)
 
         # 记录上下文构建日志
@@ -97,9 +104,51 @@ class ContextManager:
         return BuildContext(
             system_prompt=system_prompt,
             memory_context=memory_context,
-            messages=messages,
+            messages=langchain_messages,
             metadata=metadata,
         )
+
+    def _get_history_from_short_term(self, session_id: str) -> List[Dict[str, Any]]:
+        """从短期记忆获取对话历史.
+
+        Args:
+            session_id: 会话ID
+
+        Returns:
+            历史消息列表
+        """
+        if not self.memory_manager:
+            return []
+
+        messages = self.memory_manager.short_term.get_messages(session_id)
+        return [{"role": msg.role, "content": msg.content} for msg in messages]
+
+    def _convert_to_langchain_messages(
+        self, messages: List[Dict[str, Any]]
+    ) -> List:
+        """将 dict 消息转换为 LangChain Message 格式.
+
+        Args:
+            messages: dict 格式的消息列表
+
+        Returns:
+            LangChain Message 列表
+        """
+        from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+
+        langchain_messages = []
+        for msg in messages:
+            role = msg.get("role")
+            content = msg.get("content")
+
+            if role == "user":
+                langchain_messages.append(HumanMessage(content=content))
+            elif role == "assistant":
+                langchain_messages.append(AIMessage(content=content))
+            elif role == "system":
+                langchain_messages.append(SystemMessage(content=content))
+
+        return langchain_messages
 
     def _get_memory_summary(self, session_id: str) -> str:
         """获取记忆摘要（用于系统提示词）.
