@@ -549,7 +549,7 @@ def save_memory(
 
         # 创建记忆
         memory = Memory(
-            session_id="tool_created",
+            session_id="default",
             memory_type=memory_type_enum,
             content=content[:500],  # 限制长度
             importance_score=importance,
