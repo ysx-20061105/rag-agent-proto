@@ -819,7 +819,7 @@ def cmd_interactive(enable_thinking: bool = True):
     console.print(f"[dim]Extended Thinking: {thinking_status}[/dim]")
     console.print("[dim]Commands: /exit to quit, /rag to rag mode, /skills to list skills, /prompt to show system prompt, /help to show all command[/dim]\n")
 
-    thread_id = "interactive"
+    thread_id = "default"
 
     # RAG 模式状态
     rag_mode = False
