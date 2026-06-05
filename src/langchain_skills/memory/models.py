@@ -82,10 +82,20 @@ class Memory:
 class Message:
     """消息数据模型."""
 
-    role: str  # "user" 或 "assistant"
+    role: str  # "user" | "assistant" | "tool_call" | "tool_result" | "system"
     content: str
     timestamp: datetime = field(default_factory=datetime.now)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    tool_name: Optional[str] = None
+    tool_call_id: Optional[str] = None
+    token_estimate: Optional[int] = None
+
+    def estimate_tokens(self) -> int:
+        """估算消息的 token 数量（1 token ≈ 4 字符）."""
+        if self.token_estimate is not None:
+            return self.token_estimate
+        self.token_estimate = len(self.content) // 4 + 1
+        return self.token_estimate
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式."""
@@ -94,6 +104,8 @@ class Message:
             "content": self.content,
             "timestamp": self.timestamp.isoformat(),
             "metadata": self.metadata,
+            "tool_name": self.tool_name,
+            "tool_call_id": self.tool_call_id,
         }
 
     @classmethod
@@ -108,6 +120,8 @@ class Message:
                 else datetime.now()
             ),
             metadata=data.get("metadata", {}),
+            tool_name=data.get("tool_name"),
+            tool_call_id=data.get("tool_call_id"),
         )
 
 

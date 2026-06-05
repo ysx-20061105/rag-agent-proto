@@ -11,6 +11,7 @@
 - **RAG 模式**: 知识库问答，支持文档上传、引用标注
 - **Web Demo**: React + FastAPI + SSE 实时交互
 - **记忆系统**: 短期记忆 + 长期记忆，支持记忆提取、降级、遗忘策略
+- **短期记忆压缩**: 两层压缩机制（微压缩 + 全压缩），基于 token 使用率自动触发
 - **上下文工程**: 动态系统提示词、记忆注入、工具访问记忆
 
 ## 快速开始
@@ -172,7 +173,7 @@ Query Rewrite (LLM) → 多个查询变体
 
 ## 记忆系统
 
-提供对话上下文记忆功能，支持短期记忆和长期记忆。
+提供对话上下文记忆功能，支持短期记忆和长期记忆，以及两层压缩机制。
 
 ### 架构
 
@@ -185,18 +186,44 @@ Query Rewrite (LLM) → 多个查询变体
 │  │  Memory     │  │  Memory     │  │  Strategy    │    │
 │  │ (进程内存)   │  │ (SQLite)    │  │ (混合策略)   │    │
 │  └─────────────┘  └─────────────┘  └─────────────┘    │
+│  ┌─────────────────────────────────────────────────┐   │
+│  │           MemoryExtractorAgent (LLM)            │   │
+│  │  从对话中提取摘要、偏好、事实到长期记忆           │   │
+│  └─────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────┘
 ```
+
+### 两层压缩机制
+
+短期记忆支持基于 token 使用率的自动压缩：
+
+```
+add_message() → 检查 token 使用率
+  ├─ >= 40% → 微压缩 (micro compress)
+  │   ├─ MemoryExtractorAgent 提取记忆到长期存储
+  │   └─ 压缩旧工具结果为简短摘要
+  └─ >= 80% → 全压缩 (full compress)
+      ├─ MemoryExtractorAgent 提取记忆到长期存储
+      └─ 将旧对话段压缩为摘要段
+```
+
+| 压缩类型 | 触发条件 | 压缩策略 | 保留消息 |
+|----------|----------|----------|----------|
+| **微压缩** | token >= 40% | 将旧 tool_call/tool_result 替换为摘要 | 最近 30% 消息 |
+| **全压缩** | token >= 80% | 将旧对话段压缩为单条摘要 | 最近 40% 消息 |
 
 ### 功能
 
 | 功能 | 描述 |
 |------|------|
-| **短期记忆** | 基于进程内存的会话级记忆，支持最大消息数限制 |
+| **短期记忆** | 基于进程内存的会话级记忆，支持 user/assistant/tool_call/tool_result/system 消息 |
 | **长期记忆** | 基于 SQLite 的持久化记忆，支持跨会话保留 |
 | **记忆提取** | 自动提取对话摘要、用户偏好、重要事实 |
 | **记忆降级** | 新会话开始时加载相关长期记忆 |
 | **遗忘策略** | 混合策略（时间衰减 + 访问频率 + 重要性评分） |
+| **微压缩** | token >= 40% 时压缩旧工具结果 |
+| **全压缩** | token >= 80% 时将旧对话段压缩为摘要 |
+| **LLM 提取** | MemoryExtractorAgent 使用 LLM 智能提取记忆 |
 
 ### 使用示例
 
@@ -226,10 +253,17 @@ forgotten = agent.apply_forgetting()
 |------|--------|------|
 | `MEMORY_DB_PATH` | ./memory.db | SQLite 数据库路径 |
 | `MEMORY_MAX_MESSAGES` | 50 | 短期记忆最大消息数 |
+| `MEMORY_MAX_TOKENS` | 10000 | 短期记忆最大 token 数 |
+| `MEMORY_MICRO_COMPRESS_THRESHOLD` | 0.4 | 微压缩触发阈值（token 使用率） |
+| `MEMORY_FULL_COMPRESS_THRESHOLD` | 0.8 | 全压缩触发阈值（token 使用率） |
 | `MEMORY_DECAY_RATE` | 0.1 | 时间衰减率 |
 | `MEMORY_MAX_AGE_DAYS` | 30 | 最大保留天数 |
 | `MEMORY_AUTO_EXTRACT` | true | 是否自动提取 |
 | `MEMORY_EXTRACT_THRESHOLD` | 10 | 提取阈值（消息数） |
+| `MEMORY_EXTRACTOR_API_KEY` | - | 提取 Agent API Key（默认使用主 Agent 的 key） |
+| `MEMORY_EXTRACTOR_BASE_URL` | - | 提取 Agent API 代理地址 |
+| `MEMORY_EXTRACTOR_MODEL` | claude-haiku-4-5-20250414 | 提取 Agent 使用的模型 |
+| `MEMORY_EXTRACTOR_ENABLED` | true | 是否启用提取 Agent |
 
 ## 上下文工程
 
@@ -306,8 +340,9 @@ src/langchain_skills/
 ├── memory/               # 记忆系统模块
 │   ├── models.py         # 数据模型 (Memory, Message, SessionMetadata)
 │   ├── config.py         # 配置管理
-│   ├── short_term.py     # 短期记忆 (进程内存)
+│   ├── short_term.py     # 短期记忆 (进程内存，支持两层压缩)
 │   ├── long_term.py      # 长期记忆 (SQLite)
+│   ├── extractor_agent.py # 记忆提取 Agent (LLM 驱动)
 │   └── memory_manager.py # 记忆管理器 (核心协调器)
 ├── context/              # 上下文工程模块
 │   ├── types.py          # 数据类型定义
@@ -340,6 +375,7 @@ tests/
 │   ├── test_fusion.py
 │   ├── test_citation.py
 │   ├── test_memory.py    # 记忆系统测试
+│   ├── test_compression.py # 两层压缩机制测试
 │   └── test_context.py   # 上下文工程测试
 └── integration/          # 集成测试
     └── test_rag_pipeline.py
@@ -357,10 +393,17 @@ tests/
 | `SKILLS_DEBUG` | 调试模式 | false |
 | `MEMORY_DB_PATH` | SQLite 数据库路径 | ./memory.db |
 | `MEMORY_MAX_MESSAGES` | 短期记忆最大消息数 | 50 |
+| `MEMORY_MAX_TOKENS` | 短期记忆最大 token 数 | 10000 |
+| `MEMORY_MICRO_COMPRESS_THRESHOLD` | 微压缩触发阈值 | 0.4 |
+| `MEMORY_FULL_COMPRESS_THRESHOLD` | 全压缩触发阈值 | 0.8 |
 | `MEMORY_DECAY_RATE` | 时间衰减率 | 0.1 |
 | `MEMORY_MAX_AGE_DAYS` | 最大保留天数 | 30 |
 | `MEMORY_AUTO_EXTRACT` | 是否自动提取 | true |
 | `MEMORY_EXTRACT_THRESHOLD` | 提取阈值（消息数） | 10 |
+| `MEMORY_EXTRACTOR_API_KEY` | 提取 Agent API Key | - |
+| `MEMORY_EXTRACTOR_BASE_URL` | 提取 Agent API 代理地址 | - |
+| `MEMORY_EXTRACTOR_MODEL` | 提取 Agent 模型 | claude-haiku-4-5-20250414 |
+| `MEMORY_EXTRACTOR_ENABLED` | 是否启用提取 Agent | true |
 
 ## 参考文档
 

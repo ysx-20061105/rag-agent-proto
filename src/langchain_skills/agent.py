@@ -15,6 +15,7 @@ LangChain Skills Agent 主体
 - 事件级流式输出 (thinking / text / tool_call / tool_result)
 """
 
+import json
 import logging
 import os
 import warnings
@@ -325,6 +326,10 @@ When a user request matches a skill's description, use the load_skill tool to ge
             context=self.context,
         )
 
+        # 记忆系统：保存工具调用和结果
+        if self.memory_manager:
+            self._save_tool_messages_to_memory(result, thread_id)
+
         # 记忆系统：保存AI响应
         if self.memory_manager:
             response = self.get_last_response(result)
@@ -333,6 +338,43 @@ When a user request matches a skill's description, use the load_skill tool to ge
                 context_logger.log_agent_call(thread_id, message, len(response))
 
         return result
+
+    def _save_tool_messages_to_memory(self, result: dict, thread_id: str) -> None:
+        """从 agent 结果中提取工具消息并保存到短期记忆.
+
+        Args:
+            result: agent invoke 的结果
+            thread_id: 会话 ID
+        """
+        if not self.memory_manager:
+            return
+
+        messages = result.get("messages", [])
+        for msg in messages:
+            # 处理包含 tool_calls 的 AIMessage
+            if hasattr(msg, "tool_calls") and msg.tool_calls:
+                for tc in msg.tool_calls:
+                    tool_name = tc.get("name", "")
+                    args = tc.get("args", {})
+                    tool_id = tc.get("id", "")
+                    self.memory_manager.add_message(
+                        thread_id, "tool_call",
+                        content=json.dumps(args, ensure_ascii=False)[:500],
+                        tool_name=tool_name,
+                        tool_call_id=tool_id,
+                    )
+
+            # 处理 ToolMessage
+            if hasattr(msg, "type") and msg.type == "tool":
+                tool_name = getattr(msg, "name", "unknown")
+                content = str(getattr(msg, "content", ""))[:2000]
+                tool_call_id = getattr(msg, "tool_call_id", "")
+                self.memory_manager.add_message(
+                    thread_id, "tool_result",
+                    content=content,
+                    tool_name=tool_name,
+                    tool_call_id=tool_call_id,
+                )
 
     def stream(self, message: str, thread_id: str = "default") -> Iterator[dict]:
         """
@@ -422,6 +464,14 @@ When a user request matches a skill's description, use the load_skill tool to ge
                         for ev in self._process_tool_calls(chunk.tool_calls, emitter, tracker):
                             if debug:
                                 print(f"[DEBUG] Yielding from tool_calls: {ev.type}")
+                            # 记忆系统：保存工具调用到短期记忆
+                            if self.memory_manager and ev.type == "tool_call":
+                                self.memory_manager.add_message(
+                                    thread_id, "tool_call",
+                                    content=json.dumps(ev.data.get("args", {}), ensure_ascii=False)[:500],
+                                    tool_name=ev.data.get("name", ""),
+                                    tool_call_id=ev.data.get("id", ""),
+                                )
                             yield ev.data
 
                 # 处理 ToolMessage (工具执行结果)
@@ -432,6 +482,13 @@ When a user request matches a skill's description, use the load_skill tool to ge
                     for ev in self._process_tool_result(chunk, emitter, tracker):
                         if debug:
                             print(f"[DEBUG] Yielding: {ev.type}")
+                        # 记忆系统：保存工具结果到短期记忆
+                        if self.memory_manager and ev.type == "tool_result":
+                            self.memory_manager.add_message(
+                                thread_id, "tool_result",
+                                content=ev.data.get("content", "")[:2000],
+                                tool_name=ev.data.get("name", ""),
+                            )
                         yield ev.data
 
             if debug:

@@ -111,6 +111,9 @@ class ContextManager:
     def _get_history_from_short_term(self, session_id: str) -> List[Dict[str, Any]]:
         """从短期记忆获取对话历史.
 
+        将 tool_call/tool_result 消息转换为可读格式，
+        保持 user/assistant/system 消息不变。
+
         Args:
             session_id: 会话ID
 
@@ -121,7 +124,24 @@ class ContextManager:
             return []
 
         messages = self.memory_manager.short_term.get_messages(session_id)
-        return [{"role": msg.role, "content": msg.content} for msg in messages]
+        result = []
+
+        for msg in messages:
+            if msg.role in ("user", "assistant", "system"):
+                result.append({"role": msg.role, "content": msg.content})
+            elif msg.role == "tool_call":
+                # 工具调用转换为 assistant 消息的一部分
+                tool_summary = f"[调用工具 {msg.tool_name}] {msg.content[:100]}"
+                if result and result[-1]["role"] == "assistant":
+                    result[-1]["content"] += f"\n{tool_summary}"
+                else:
+                    result.append({"role": "assistant", "content": tool_summary})
+            elif msg.role == "tool_result":
+                # 工具结果转换为 system 消息
+                tool_summary = f"[工具结果 {msg.tool_name}] {msg.content[:200]}"
+                result.append({"role": "system", "content": tool_summary})
+
+        return result
 
     def _convert_to_langchain_messages(
         self, messages: List[Dict[str, Any]]
@@ -139,7 +159,7 @@ class ContextManager:
         langchain_messages = []
         for msg in messages:
             role = msg.get("role")
-            content = msg.get("content")
+            content = msg.get("content", "")
 
             if role == "user":
                 langchain_messages.append(HumanMessage(content=content))

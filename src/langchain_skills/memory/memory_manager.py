@@ -1,16 +1,17 @@
 """记忆管理器模块.
 
 核心协调器，负责短期记忆和长期记忆的协调管理，
-包括记忆提取、降级和遗忘策略。
+包括记忆提取、降级、遗忘策略和两层压缩机制。
 """
 
 import logging
 import math
 import re
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Literal
 
 from .config import MemoryConfig, get_config
+from .extractor_agent import MemoryExtractorAgent
 from .long_term import LongTermMemory
 from .models import Memory, MemoryType, Message, SessionMetadata
 from .short_term import ShortTermMemory
@@ -236,7 +237,8 @@ class MemoryExtractor:
 class MemoryManager:
     """记忆管理器.
 
-    核心协调器，负责短期记忆和长期记忆的协调管理。
+    核心协调器，负责短期记忆和长期记忆的协调管理，
+    包括两层压缩机制。
     """
 
     def __init__(self, config: Optional[MemoryConfig] = None):
@@ -250,6 +252,7 @@ class MemoryManager:
         self.long_term = LongTermMemory(self.config.long_term)
         self.forgetting_strategy = ForgettingStrategy(self.config)
         self.extractor = MemoryExtractor(self.config)
+        self.extraction_agent = MemoryExtractorAgent(self.config.extraction_agent)
 
         # 会话元数据缓存
         self._sessions: dict[str, SessionMetadata] = {}
@@ -297,24 +300,93 @@ class MemoryManager:
 
             logger.info(f"结束会话: {session_id}")
 
-    def add_message(self, session_id: str, role: str, content: str) -> None:
+    def add_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        tool_name: Optional[str] = None,
+        tool_call_id: Optional[str] = None,
+    ) -> None:
         """添加消息.
 
         Args:
             session_id: 会话ID
-            role: 消息角色 ("user" 或 "assistant")
+            role: 消息角色 ("user" | "assistant" | "tool_call" | "tool_result" | "system")
             content: 消息内容
+            tool_name: 工具名称（tool_call/tool_result 时使用）
+            tool_call_id: 工具调用ID（tool_call/tool_result 时使用）
         """
-        self.short_term.add_message(session_id, role, content)
+        compression_type = self.short_term.add_message(
+            session_id, role, content, tool_name=tool_name, tool_call_id=tool_call_id
+        )
         logger.debug(f"添加消息: session={session_id}, role={role}, length={len(content)}")
 
-        # 如果是用户消息，检查是否需要提取
+        # 处理压缩需求
+        if compression_type == "full":
+            logger.info(f"触发全压缩: session={session_id}")
+            self._full_compress(session_id)
+        elif compression_type == "micro":
+            logger.info(f"触发微压缩: session={session_id}")
+            self._micro_compress(session_id)
+
+        # 如果是用户消息，检查是否需要提取（兼容旧逻辑）
         if role == "user":
             message_count = self.short_term.get_message_count(session_id)
             if message_count >= self.config.extraction.extract_threshold:
                 if self.config.extraction.auto_extract:
                     logger.info(f"达到提取阈值，触发记忆提取: session={session_id}, count={message_count}")
                     self.extract_to_long_term(session_id)
+
+    def _micro_compress(self, session_id: str) -> None:
+        """微压缩：提取记忆到长期存储，然后压缩旧工具结果.
+
+        Args:
+            session_id: 会话ID
+        """
+        messages = self.short_term.get_messages(session_id)
+        if not messages:
+            return
+
+        # 使用 LLM 提取记忆到长期存储
+        extracted = self.extraction_agent.extract(messages, session_id)
+        for memory in extracted:
+            self.long_term.save_memory(memory)
+            logger.debug(f"微压缩提取记忆: {memory.memory_type.value}: {memory.content[:50]}...")
+
+        # 压缩旧工具结果
+        saved_tokens = self.short_term.compress_old_tool_results(session_id)
+        logger.info(f"微压缩完成: session={session_id}, 节省约 {saved_tokens} tokens")
+
+        context_logger.log_memory_operation(
+            "micro_compress", session_id,
+            f"提取 {len(extracted)} 条记忆, 节省 {saved_tokens} tokens"
+        )
+
+    def _full_compress(self, session_id: str) -> None:
+        """全压缩：提取记忆到长期存储，然后将旧对话段压缩为摘要.
+
+        Args:
+            session_id: 会话ID
+        """
+        messages = self.short_term.get_messages(session_id)
+        if not messages:
+            return
+
+        # 使用 LLM 提取记忆到长期存储
+        extracted = self.extraction_agent.extract(messages, session_id)
+        for memory in extracted:
+            self.long_term.save_memory(memory)
+            logger.debug(f"全压缩提取记忆: {memory.memory_type.value}: {memory.content[:50]}...")
+
+        # 压缩旧对话段
+        saved_tokens = self.short_term.compress_old_segments(session_id)
+        logger.info(f"全压缩完成: session={session_id}, 节省约 {saved_tokens} tokens")
+
+        context_logger.log_memory_operation(
+            "full_compress", session_id,
+            f"提取 {len(extracted)} 条记忆, 节省 {saved_tokens} tokens"
+        )
 
     def get_context(self, session_id: str) -> str:
         """获取上下文（短期 + 相关长期记忆）.
@@ -350,7 +422,7 @@ class MemoryManager:
         return "\n".join(context_parts)
 
     def extract_to_long_term(self, session_id: str) -> List[Memory]:
-        """从短期记忆提取到长期记忆.
+        """从短期记忆提取到长期记忆（使用规则提取器）.
 
         Args:
             session_id: 会话ID
