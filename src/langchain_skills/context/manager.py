@@ -152,6 +152,21 @@ class ContextManager:
 
         # 搜索相关长期记忆
         memories = self.memory_manager.search_relevant_memories(user_message, limit=3)
+        
+        # 如果没有找到相关记忆，获取最近的事实和偏好记忆
+        if not memories:
+            memories = []
+            # 获取用户偏好
+            preferences = self.memory_manager.long_term.search_memories(
+                "", memory_type=MemoryType.PREFERENCE, limit=2
+            )
+            memories.extend(preferences)
+            # 获取重要事实
+            facts = self.memory_manager.long_term.search_memories(
+                "", memory_type=MemoryType.FACT, limit=2
+            )
+            memories.extend(facts)
+
         if not memories:
             return ""
 
